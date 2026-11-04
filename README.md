@@ -1,5 +1,7 @@
 # 歌で覚える / Study Songs — Universe 74
 
+**Includes offline AI (~544 MB) / オフラインAI内蔵（約544 MB）**
+
 Turn a topic or notes (or a summary from まとめ屋) into catchy memory lyrics — rap, pop, nursery rhyme or chant — then play them over a simple generated beat and melody (WebAudio) with karaoke-style lyrics. Optional robot-voice chant (speechSynthesis), lyrics/WAV export, and a "copy prompt & open Suno" button.
 
 Honest note: it doesn't generate real sung vocals.
