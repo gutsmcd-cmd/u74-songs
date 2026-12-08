@@ -5,9 +5,11 @@
 export type Msg = { role: 'system' | 'user' | 'assistant'; content: string }
 export type Engine = 'small' | 'better' | 'gemini'
 
+// One on-device model: Gemma 3 1B instruct, 4-bit (the old Qwen2.5-0.5B 8-bit files produced garbage and
+// could not write Japanese). The same q4 file runs on WebGPU or, as a fallback, on the CPU (WASM).
 export const MODELS = {
-  small: { id: 'onnx-community/Qwen2.5-0.5B-Instruct', gpuDtype: 'q4f16', cpuDtype: 'q8', gpuMB: 483, cpuMB: 512 },
-  better: { id: 'onnx-community/Qwen2.5-1.5B-Instruct', gpuDtype: 'q4f16', cpuDtype: 'q4f16', gpuMB: 1222, cpuMB: 1222 },
+  small: { id: 'onnx-community/gemma-3-1b-it-ONNX', gpuDtype: 'q4', cpuDtype: 'q4', gpuMB: 880, cpuMB: 880 },
+  better: { id: 'onnx-community/gemma-3-1b-it-ONNX', gpuDtype: 'q4', cpuDtype: 'q4', gpuMB: 880, cpuMB: 880 },
 } as const
 
 export const isMock = new URLSearchParams(location.search).has('mock')

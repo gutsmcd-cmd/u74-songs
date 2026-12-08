@@ -1,0 +1,41 @@
+{
+ "partMB": 24,
+ "files": [
+  {
+   "repo": "onnx-community/gemma-3-1b-it-ONNX",
+   "rev": "a58439f40017d3b99c7d378ff525e54e0ba08ebf",
+   "path": "config.json"
+  },
+  {
+   "repo": "onnx-community/gemma-3-1b-it-ONNX",
+   "rev": "a58439f40017d3b99c7d378ff525e54e0ba08ebf",
+   "path": "generation_config.json"
+  },
+  {
+   "repo": "onnx-community/gemma-3-1b-it-ONNX",
+   "rev": "a58439f40017d3b99c7d378ff525e54e0ba08ebf",
+   "path": "tokenizer_config.json"
+  },
+  {
+   "repo": "onnx-community/gemma-3-1b-it-ONNX",
+   "rev": "a58439f40017d3b99c7d378ff525e54e0ba08ebf",
+   "path": "tokenizer.json",
+   "size": 20323013,
+   "sha256": "55da1312bdf1d7d8fe8d9d1b3eed04086261149e6034e0ac3f8c633b67f5aac8"
+  },
+  {
+   "repo": "onnx-community/gemma-3-1b-it-ONNX",
+   "rev": "a58439f40017d3b99c7d378ff525e54e0ba08ebf",
+   "path": "onnx/model_q4.onnx",
+   "size": 347363,
+   "sha256": "69686023e5892376e38fcbcdd0c77af432c55b3bcd03aee6d561bd1f04507da0"
+  },
+  {
+   "repo": "onnx-community/gemma-3-1b-it-ONNX",
+   "rev": "a58439f40017d3b99c7d378ff525e54e0ba08ebf",
+   "path": "onnx/model_q4.onnx_data",
+   "size": 859106816,
+   "sha256": "c2370070be257a98d50e17d81be13e18304c39e7e6d9d1416f8f883681d2a17b"
+  }
+ ]
+}

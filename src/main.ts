@@ -1,14 +1,18 @@
 import './style.css'
 import './songs.css'
 import { STR, fmt, type Lang, type Key } from './i18n'
-import { loadModel, hasWebGPU, isMock, GEMINI_KEY, type Engine } from './llm'
+import { modelCard, CARD_CSS } from './modelui'
+import { cleanup } from './modelstore'
+import { loadModel, isMock, GEMINI_KEY, hasWebGPU, type Engine } from './llm'
 import { write, parse, toText, type Style, type Section, type OutLang } from './lyrics'
 import { Band, renderWav, units } from './music'
 
 let lang: Lang = (localStorage.getItem('u74-lang') as Lang) || 'en'
 let outLang: OutLang = lang
 let style: Style = 'pop'
-let engine: Engine = (localStorage.getItem('u74-engine') as Engine) || 'small'
+let engine: Engine = localStorage.getItem('u74-engine') === 'gemini' ? 'gemini' : 'small'
+document.head.append(Object.assign(document.createElement('style'), { textContent: CARD_CSS }))
+const card = modelCard(() => lang, undefined, () => void cleanup(['transformers-cache']))
 let notes = ''
 let secs: Section[] = []
 let voice = false
@@ -36,7 +40,8 @@ function render() {
     <div class="row">${h?.text ? `<button class="ghost" id="fromSum">${t('fromSum')}${h.title ? '：' + esc(h.title) : ''}</button>` : `<a class="note" href="https://gutsmcd-cmd.github.io/u74-summarize/">${t('sumLink')}</a>`}</div>
     <div class="row"><span>${t('style')}</span>${(['rap', 'pop', 'nursery', 'chant'] as Style[]).map(s => `<button class="chip" data-s="${s}" aria-pressed="${s === style}">${t(s)}</button>`).join('')}</div>
     <div class="row"><span>${t('outLang')}</span><button class="chip" data-o="ja" aria-pressed="${outLang === 'ja'}">日本語</button><button class="chip" data-o="en" aria-pressed="${outLang === 'en'}">English</button></div>
-    <div class="row"><span>${t('engine')}</span><select id="engine">${(['small', 'better', 'gemini'] as Engine[]).map(e => `<option value="${e}" ${e === engine ? 'selected' : ''}>${t(e)}</option>`).join('')}</select></div>
+    <div class="row"><span>${t('engine')}</span><select id="engine">${(['small', 'gemini'] as Engine[]).map(e => `<option value="${e}" ${e === engine ? 'selected' : ''}>${t(e)}</option>`).join('')}</select></div>
+    <div id="aicard"></div>
     <div class="row"><button class="go" id="write">${t('write')}</button></div>
     <progress id="bar" value="0" max="1" hidden></progress>
     <p class="status" id="status"></p>
@@ -63,11 +68,17 @@ function drawKaraoke() {
     `<p class="line" data-k="${si}-${li}">${units(l).map((w, wi) => `<span data-w="${wi}">${esc(w)}</span>`).join(/[\u3040-\u30ff\u4e00-\u9fff]/.test(l) ? '' : ' ')}</p>`).join('')}</div>`).join('')
 }
 
+// Gemma 3 1B (4-bit) needs the phone's graphics chip (WebGPU); without it the 880 MB download would be wasted.
+let gpuOk: boolean | undefined
+void hasWebGPU().then((ok) => { const changed = gpuOk !== ok; gpuOk = ok; if (changed && !ok) render() })
+
 function wire() {
   document.querySelectorAll<HTMLButtonElement>('[data-l]').forEach(b => b.onclick = () => { lang = b.dataset.l as Lang; outLang = lang; localStorage.setItem('u74-lang', lang); render() })
   document.querySelectorAll<HTMLButtonElement>('[data-s]').forEach(b => b.onclick = () => { style = b.dataset.s as Style; render() })
   document.querySelectorAll<HTMLButtonElement>('[data-o]').forEach(b => b.onclick = () => { outLang = b.dataset.o as OutLang; render() })
-  $<HTMLSelectElement>('#engine').onchange = e => { engine = (e.target as HTMLSelectElement).value as Engine; localStorage.setItem('u74-engine', engine) }
+  const slot = document.querySelector('#aicard')
+  if (slot && engine !== 'gemini') { if (gpuOk === false) slot.innerHTML = `<p class="err">${t('noGpu')}</p>`; else { slot.append(card.el); card.refresh() } }
+  $<HTMLSelectElement>('#engine').onchange = e => { engine = (e.target as HTMLSelectElement).value as Engine; localStorage.setItem('u74-engine', engine); render() }
   const fs = document.querySelector<HTMLButtonElement>('#fromSum')
   if (fs) fs.onclick = () => { const h = handoff(); if (h) { $<HTMLTextAreaElement>('#notes').value = h.text; outLang = h.lang || outLang; render() } }
   $('#write').onclick = doWrite
@@ -96,7 +107,9 @@ async function doWrite() {
   if (!notes) { status(t('needNotes'), true); document.body.dataset.state = 'error'; return }
   let eng = engine
   if (eng === 'gemini' && !localStorage.getItem(GEMINI_KEY) && !isMock) { status(t('needKey'), true); return }
-  if (eng === 'better' && !isMock && !(await hasWebGPU())) eng = 'small'
+  if (eng === 'better') eng = 'small'
+  if (eng === 'small' && !isMock && !(await hasWebGPU())) { status(t('noGpu'), true); return }
+  if (eng === 'small' && !isMock && !(await card.ready())) { try { await card.get() } catch { status(t('dlFail'), true); return } }
   busy = true; stop()
   const bar = $<HTMLProgressElement>('#bar'), btn = $<HTMLButtonElement>('#write')
   btn.disabled = true; bar.hidden = false; bar.removeAttribute('value')
