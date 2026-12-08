@@ -5,7 +5,7 @@ import { loadModel, hasWebGPU, isMock, GEMINI_KEY, type Engine } from './llm'
 import { write, parse, toText, type Style, type Section, type OutLang } from './lyrics'
 import { Band, renderWav, units } from './music'
 
-let lang: Lang = (localStorage.getItem('u74-lang') as Lang) || (navigator.language.startsWith('ja') ? 'ja' : 'en')
+let lang: Lang = (localStorage.getItem('u74-lang') as Lang) || 'en'
 let outLang: OutLang = lang
 let style: Style = 'pop'
 let engine: Engine = (localStorage.getItem('u74-engine') as Engine) || 'small'
@@ -24,7 +24,7 @@ const handoff = () => { try { return JSON.parse(localStorage.getItem('u74-handof
 function render() {
   const ta = document.querySelector<HTMLTextAreaElement>('#notes'); if (ta) notes = ta.value
   document.documentElement.lang = lang
-  document.title = `${STR.ja.title} / ${STR.en.title}`
+  document.title = STR[lang].title
   const h = handoff()
   $('#app').innerHTML = `<main>
   <div class="top"><a href="https://gutsmcd-cmd.github.io/universe-74/">${t('portal')}</a>
