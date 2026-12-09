@@ -5,3 +5,4 @@ textarea.tall{min-height:220px}
 .line{margin:.25rem 0;font-size:1.25rem;line-height:1.5;color:var(--muted);transition:color .2s}
 .line.on{color:var(--ink);font-weight:700}
 .line span.sung{color:var(--cy);text-shadow:0 0 10px #5ef2ff88}
+.draft{white-space:pre-wrap;font:inherit;font-size:.9rem;background:rgba(157,174,152,.18);border-left:4px solid #9DAE98;border-radius:8px;padding:.5rem .7rem;max-height:14em;overflow:auto;margin:.4rem 0}

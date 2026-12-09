@@ -3,7 +3,8 @@ import './songs.css'
 import { STR, fmt, type Lang, type Key } from './i18n'
 import { modelCard, CARD_CSS } from './modelui'
 import { cleanup } from './modelstore'
-import { loadModel, isMock, GEMINI_KEY, hasWebGPU, type Engine } from './llm'
+import { loadModel, isMock, GEMINI_KEY, checkGpu, selfTest, GpuError, StalledError, BadOutputError, type Engine } from './llm'
+import type { GpuInfo } from './gpu'
 import { write, parse, toText, type Style, type Section, type OutLang } from './lyrics'
 import { Band, renderWav, units } from './music'
 
@@ -45,6 +46,7 @@ function render() {
     <div class="row"><button class="go" id="write">${t('write')}</button></div>
     <progress id="bar" value="0" max="1" hidden></progress>
     <p class="status" id="status"></p>
+    <pre class="draft" id="draft" hidden></pre>
   </section>
   <section class="card" id="songCard" ${secs.length ? '' : 'hidden'}>
     <div class="row"><button class="go" id="play">${t('play')}</button>
@@ -69,15 +71,34 @@ function drawKaraoke() {
 }
 
 // Gemma 3 1B (4-bit) needs the phone's graphics chip (WebGPU); without it the 880 MB download would be wasted.
-let gpuOk: boolean | undefined
-void hasWebGPU().then((ok) => { const changed = gpuOk !== ok; gpuOk = ok; if (changed && !ok) render() })
+let gpu: GpuInfo | undefined
+void checkGpu().then((g) => { const changed = gpu?.ok !== g.ok; gpu = g; if (changed) render() })
+const esc2 = (x: string) => x.replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]!)
+/** Plain-language reason the on-device AI can't run here, and what to do instead. */
+function gpuMessage(g: GpuInfo | undefined, reason?: string): string {
+  const r = reason ?? g?.reason ?? 'no-webgpu'
+  const wv = g?.webview
+  let m = r === 'limits' ? t('gpuLimits') : r === 'device' ? t('gpuDevice') : wv ? t('noGpuApk') : t('noGpu')
+  if (g && r !== 'no-webgpu' && r !== 'no-adapter') m += ' ' + fmt(t('gpuInfo'), { vendor: g.vendor || '?', arch: g.architecture || '?', f16: g.shaderF16 ? 'yes' : 'no', bind: g.maxStorageBindingMB, buf: g.maxBufferMB })
+  return m
+}
+function failMessage(e: unknown): string {
+  if (e instanceof GpuError) return gpuMessage(e.gpu ?? gpu, e.reason)
+  if (e instanceof StalledError) return t('stalled')
+  if (e instanceof BadOutputError) return fmt(t('badOutput'), { sample: esc2(e.sample.replace(/\s+/g, ' ').trim() || '—') })
+  const m = String((e as Error)?.message ?? e)
+  if (/gpu-lost|device lost|Device was lost/i.test(m)) return t('gpuLost')
+  if (/no-webgpu:(\S+)/.test(m)) return gpuMessage(gpu, m.match(/no-webgpu:(\S+)/)![1])
+  if (/bad_alloc|out of memory|OOM|allocation failed/i.test(m)) return t('noMemory')
+  return m
+}
 
 function wire() {
   document.querySelectorAll<HTMLButtonElement>('[data-l]').forEach(b => b.onclick = () => { lang = b.dataset.l as Lang; outLang = lang; localStorage.setItem('u74-lang', lang); render() })
   document.querySelectorAll<HTMLButtonElement>('[data-s]').forEach(b => b.onclick = () => { style = b.dataset.s as Style; render() })
   document.querySelectorAll<HTMLButtonElement>('[data-o]').forEach(b => b.onclick = () => { outLang = b.dataset.o as OutLang; render() })
   const slot = document.querySelector('#aicard')
-  if (slot && engine !== 'gemini') { if (gpuOk === false) slot.innerHTML = `<p class="err">${t('noGpu')}</p>`; else { slot.append(card.el); card.refresh() } }
+  if (slot && engine !== 'gemini') { if (gpu && !gpu.ok) slot.innerHTML = `<p class="err">${esc2(gpuMessage(gpu))}</p>`; else { slot.append(card.el); card.refresh(); if (gpu?.ok) { const gi = document.createElement('p'); gi.className = 'note gpuinfo'; gi.textContent = fmt(t('gpuInfo'), { vendor: gpu.vendor || '?', arch: gpu.architecture || '?', f16: gpu.shaderF16 ? 'yes' : 'no', bind: gpu.maxStorageBindingMB, buf: gpu.maxBufferMB }) + (gpu.subgroups ? ` · subgroups ${gpu.subgroupSize || '?'}` : ''); slot.append(gi) } } }
   $<HTMLSelectElement>('#engine').onchange = e => { engine = (e.target as HTMLSelectElement).value as Engine; localStorage.setItem('u74-engine', engine); render() }
   const fs = document.querySelector<HTMLButtonElement>('#fromSum')
   if (fs) fs.onclick = () => { const h = handoff(); if (h) { $<HTMLTextAreaElement>('#notes').value = h.text; outLang = h.lang || outLang; render() } }
@@ -108,7 +129,7 @@ async function doWrite() {
   let eng = engine
   if (eng === 'gemini' && !localStorage.getItem(GEMINI_KEY) && !isMock) { status(t('needKey'), true); return }
   if (eng === 'better') eng = 'small'
-  if (eng === 'small' && !isMock && !(await hasWebGPU())) { status(t('noGpu'), true); return }
+  if (eng === 'small' && !isMock) { const g = await checkGpu(); gpu = g; if (!g.ok) { render(); status(gpuMessage(g), true); return } }
   if (eng === 'small' && !isMock && !(await card.ready())) { try { await card.get() } catch { status(t('dlFail'), true); return } }
   busy = true; stop()
   const bar = $<HTMLProgressElement>('#bar'), btn = $<HTMLButtonElement>('#write')
@@ -117,15 +138,33 @@ async function doWrite() {
   try {
     status(t('loading'))
     const info = await loadModel(eng, (f, l, tot) => { bar.value = f; status(`${t('loading')} ${Math.round(l)} / ${Math.round(tot)} MB`) })
-    const dev = info.device === 'webgpu' ? t('gpu') : info.device === 'wasm' ? t('cpu') : ''
+    const dev = info.device === 'webgpu' ? t('gpu') : ''
+    if (eng === 'small' && !isMock) {
+      const ts = performance.now()
+      status(t('selfTest'))
+      await selfTest(sec => status(`${t('selfTest')} ${sec} s`))
+      console.info('self-test ok in', Math.round((performance.now() - ts) / 1000), 's', gpu)
+    }
     status(`${t('writing')} ${dev}`); bar.removeAttribute('value')
-    const got = await write(eng, notes, style, outLang, s => { status(`${t('writing')} ${s.length}…`) })
+    const tw = performance.now()
+    const prog0 = { tokens: 0, chars: 0 }
+    const tick = window.setInterval(() => { if (!prog0.tokens && !prog0.chars) status(`${t('writing')} ${Math.round((performance.now() - tw) / 1000)} s ${dev}`) }, 1000)
+    let got: Section[]
+    try {
+      got = await write(eng, notes, style, outLang, (s, n) => {
+        prog0.tokens = n; prog0.chars = s.length
+        const secsN = Math.max(1, (performance.now() - tw) / 1000)
+        const prog = n ? fmt(t('progressTok'), { n, s: Math.round(secsN), r: (n / secsN).toFixed(1) }) : fmt(t('progressChr'), { n: s.length, s: Math.round(secsN) })
+        status(`${t('writing')} ${prog} ${dev}`)
+        const d = document.querySelector<HTMLPreElement>('#draft'); if (d) { d.hidden = false; d.textContent = s; d.scrollTop = d.scrollHeight }
+      })
+    } finally { clearInterval(tick) }
     if (!got.length) throw new Error('No lyrics came back. Try again or pick another style.')
     secs = got
     render()
     status(fmt(t('done'), { s: Math.round((performance.now() - t0) / 1000) }) + ' ' + dev)
     document.body.dataset.state = 'done'
-  } catch (e) { status(String((e as Error).message), true); document.body.dataset.state = 'error' }
+  } catch (e) { status(failMessage(e), true); document.body.dataset.state = 'error' }
   finally { busy = false; const b = document.querySelector<HTMLButtonElement>('#write'); if (b) b.disabled = false; const p = document.querySelector<HTMLProgressElement>('#bar'); if (p) p.hidden = true }
 }
 

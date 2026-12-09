@@ -1,12 +1,13 @@
-// Shared "brain" for Universe 74 apps: a small instruct model running in the browser
-// (transformers.js, WebGPU with WASM fallback), downloaded once and cached.
-// Optional: a user's own free Gemini key, off by default.
+// Shared "brain" for Universe 74 apps: Gemma 3 1B instruct (4-bit) running in the browser on WebGPU
+// (transformers.js), downloaded once and cached. Optional: a user's own free Gemini key, off by default.
+import { probeGpu, type GpuInfo } from './gpu'
+import { garbageReason, selfTestOk, SELFTEST_MESSAGES } from './quality'
 
 export type Msg = { role: 'system' | 'user' | 'assistant'; content: string }
 export type Engine = 'small' | 'better' | 'gemini'
 
-// One on-device model: Gemma 3 1B instruct, 4-bit (the old Qwen2.5-0.5B 8-bit files produced garbage and
-// could not write Japanese). The same q4 file runs on WebGPU or, as a fallback, on the CPU (WASM).
+// Gemma 3 1B instruct, 4-bit (the old Qwen2.5-0.5B 8-bit files produced garbage and could not write Japanese).
+// WebGPU only: this export uses GatherBlockQuantized for its embeddings, which the CPU (WASM) runtime lacks.
 export const MODELS = {
   small: { id: 'onnx-community/gemma-3-1b-it-ONNX', gpuDtype: 'q4', cpuDtype: 'q4', gpuMB: 880, cpuMB: 880 },
   better: { id: 'onnx-community/gemma-3-1b-it-ONNX', gpuDtype: 'q4', cpuDtype: 'q4', gpuMB: 880, cpuMB: 880 },
@@ -14,18 +15,23 @@ export const MODELS = {
 
 export const isMock = new URLSearchParams(location.search).has('mock')
 
-export async function hasWebGPU(): Promise<boolean> {
-  try {
-    const gpu = (navigator as unknown as { gpu?: { requestAdapter(): Promise<unknown> } }).gpu
-    return !!gpu && !!(await gpu.requestAdapter())
-  } catch { return false }
-}
+export type GpuFail = 'no-webgpu' | 'no-adapter' | 'limits' | 'device'
+export class GpuError extends Error { constructor(public reason: GpuFail, public gpu?: GpuInfo) { super('gpu:' + reason) } }
+export class StalledError extends Error { constructor() { super('stalled') } }
+export class BadOutputError extends Error { constructor(public reason: string, public sample: string) { super('bad-output:' + reason) } }
 
 let worker: Worker | null = null
 let seq = 0
-const waits = new Map<number, { onToken?: (t: string) => void; resolve: (s: string) => void; reject: (e: Error) => void }>()
+type Wait = { onToken?: (t: string, n: number) => void; resolve: (s: string) => void; reject: (e: Error) => void }
+const waits = new Map<number, Wait>()
 let loadP: Promise<void> | null = null
-let loadKey = ''
+let gpuP: Promise<GpuInfo> | null = null
+
+function killWorker() {
+  worker?.terminate(); worker = null; loadP = null; gpuP = null; selfTestP = null
+  for (const w of waits.values()) w.reject(new StalledError())
+  waits.clear()
+}
 
 function getWorker(): Worker {
   if (worker) return worker
@@ -33,25 +39,40 @@ function getWorker(): Worker {
   worker.onmessage = (e) => {
     const d = e.data
     const w = d.id != null ? waits.get(d.id) : undefined
-    if (d.type === 'token') w?.onToken?.(d.text)
-    else if (d.type === 'done') { w?.resolve(d.text); waits.delete(d.id) }
-    else if (d.type === 'error' && w) { w.reject(new Error(d.message)); waits.delete(d.id) }
+    if (d.type === 'token') w?.onToken?.(d.text, d.tokens ?? 0)
+    else if (d.type === 'done') { waits.delete(d.id); d.lost ? w?.reject(new Error('gpu-lost: ' + d.lost)) : w?.resolve(d.text) }
+    else if (d.type === 'error' && w) { waits.delete(d.id); w.reject(new Error(d.lost ? 'gpu-lost: ' + d.lost : d.message)) }
   }
+  worker.onerror = (e) => { for (const w of waits.values()) w.reject(new Error(e.message || 'worker error')); waits.clear() }
   return worker
 }
 
-export interface LoadInfo { device: 'webgpu' | 'wasm' | 'mock' | 'cloud'; sizeMB: number }
+/** Check WebGPU in the worker (same place the model runs), create a device with the limits it needs. */
+export function checkGpu(): Promise<GpuInfo> {
+  if (gpuP) return gpuP
+  gpuP = new Promise<GpuInfo>((resolve) => {
+    const w = getWorker()
+    let done = false
+    const finish = (g: GpuInfo) => { if (!done) { done = true; resolve(g) } }
+    const h = (e: MessageEvent) => { if (e.data.type === 'gpu') { w.removeEventListener('message', h); finish(e.data.gpu) } }
+    w.addEventListener('message', h)
+    w.onerror = () => { void probeGpu(false).then(finish) }
+    w.postMessage({ type: 'probe' })
+  })
+  return gpuP
+}
+
+export async function hasWebGPU(): Promise<boolean> { return (await checkGpu()).ok }
+
+export interface LoadInfo { device: 'webgpu' | 'mock' | 'cloud'; sizeMB: number }
 
 export async function loadModel(engine: Engine, onProgress: (frac: number, loadedMB: number, totalMB: number) => void): Promise<LoadInfo> {
   if (isMock) { onProgress(1, 1, 1); return { device: 'mock', sizeMB: 0 } }
   if (engine === 'gemini') return { device: 'cloud', sizeMB: 0 }
-  const gpu = await hasWebGPU()
+  const gpu = await checkGpu()
+  if (!gpu.ok) throw new GpuError(gpu.reason as GpuFail, gpu)
   const spec = MODELS[engine]
-  const device = gpu ? 'webgpu' : 'wasm'
-  const dtype = gpu ? spec.gpuDtype : spec.cpuDtype
-  const key = `${spec.id}|${device}|${dtype}`
-  if (loadP && loadKey === key) { await loadP; return { device, sizeMB: gpu ? spec.gpuMB : spec.cpuMB } }
-  loadKey = key
+  if (loadP) { await loadP; return { device: 'webgpu', sizeMB: spec.gpuMB } }
   const w = getWorker()
   loadP = new Promise<void>((resolve, reject) => {
     const h = (e: MessageEvent) => {
@@ -61,10 +82,10 @@ export async function loadModel(engine: Engine, onProgress: (frac: number, loade
       else if (d.type === 'error' && d.id == null) { w.removeEventListener('message', h); loadP = null; reject(new Error(d.message)) }
     }
     w.addEventListener('message', h)
-    w.postMessage({ type: 'load', model: spec.id, device, dtype })
+    w.postMessage({ type: 'load', model: spec.id, device: 'webgpu', dtype: spec.gpuDtype })
   })
   await loadP
-  return { device, sizeMB: gpu ? spec.gpuMB : spec.cpuMB }
+  return { device: 'webgpu', sizeMB: spec.gpuMB }
 }
 
 export const GEMINI_KEY = 'u74-gemini-key'
@@ -87,7 +108,6 @@ async function gemini(messages: Msg[], maxNewTokens: number): Promise<string> {
   return (j.candidates?.[0]?.content?.parts ?? []).map((p: { text?: string }) => p.text ?? '').join('')
 }
 
-// Deterministic fake for automated tests (?mock).
 function mock(messages: Msg[]): string {
   const u = messages[messages.length - 1].content
   if ((window as unknown as { __mockReply?: (u: string) => string }).__mockReply) return (window as unknown as { __mockReply: (u: string) => string }).__mockReply(u)
@@ -95,12 +115,43 @@ function mock(messages: Msg[]): string {
   return `MOCK: ${words.join(' ')}`
 }
 
-export async function generate(engine: Engine, messages: Msg[], maxNewTokens: number, onToken?: (t: string) => void): Promise<string> {
-  if (isMock) { const s = mock(messages); onToken?.(s); await new Promise(r => setTimeout(r, 30)); return s }
-  if (engine === 'gemini') { const s = await gemini(messages, maxNewTokens); onToken?.(s); return s }
+// Stall watchdog: on Pixel 6 (Mali) a known ONNX Runtime WebGPU bug can hang the GPU for minutes.
+// If the model produces nothing for this long (first token after loading can be slow: shader compiling), stop and say so.
+const FIRST_TOKEN_MS = 120_000
+const NEXT_TOKEN_MS = 90_000
+
+function rawGenerate(messages: Msg[], maxNewTokens: number, onToken?: (t: string, n: number) => void): Promise<string> {
   const id = ++seq
   return new Promise((resolve, reject) => {
-    waits.set(id, { onToken, resolve, reject })
+    let timer = 0
+    const arm = (ms: number) => { clearTimeout(timer); timer = window.setTimeout(() => { waits.delete(id); killWorker(); reject(new StalledError()) }, ms) }
+    arm(FIRST_TOKEN_MS)
+    waits.set(id, {
+      onToken: (t, n) => { arm(NEXT_TOKEN_MS); onToken?.(t, n) },
+      resolve: (s) => { clearTimeout(timer); resolve(s) },
+      reject: (e) => { clearTimeout(timer); reject(e) },
+    })
     getWorker().postMessage({ type: 'generate', id, messages, maxNewTokens })
   })
+}
+
+let selfTestP: Promise<void> | null = null
+/** Quick self-test once per model load: copy a short sentence. Garbage or wrong output means this GPU gives bad results. */
+export function selfTest(onTick?: (s: number) => void): Promise<void> {
+  if (selfTestP) return selfTestP
+  const t0 = performance.now()
+  const tick = onTick ? window.setInterval(() => onTick(Math.round((performance.now() - t0) / 1000)), 1000) : 0
+  selfTestP = rawGenerate(SELFTEST_MESSAGES, 16).then((out) => {
+    if (!selfTestOk(out)) throw new BadOutputError(garbageReason(out) ?? 'wrong-answer', out.slice(0, 80))
+  }).catch((e) => { selfTestP = null; throw e }).finally(() => clearInterval(tick))
+  return selfTestP
+}
+
+export async function generate(engine: Engine, messages: Msg[], maxNewTokens: number, onToken?: (t: string, n: number) => void): Promise<string> {
+  if (isMock) { const s = mock(messages); onToken?.(s, 1); await new Promise(r => setTimeout(r, 30)); return s }
+  if (engine === 'gemini') { const s = await gemini(messages, maxNewTokens); onToken?.(s, 0); return s }
+  const out = await rawGenerate(messages, maxNewTokens, onToken)
+  const bad = garbageReason(out)
+  if (bad) throw new BadOutputError(bad, out.slice(0, 80))
+  return out
 }

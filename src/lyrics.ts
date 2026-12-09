@@ -52,8 +52,8 @@ export function toText(title: string, secs: Section[]): string {
   return (title ? title + '\n\n' : '') + secs.map(s => `[${s.name}]\n${s.lines.join('\n')}`).join('\n\n') + '\n'
 }
 
-export async function write(engine: Engine, notes: string, style: Style, lang: OutLang, onStream: (s: string) => void): Promise<Section[]> {
+export async function write(engine: Engine, notes: string, style: Style, lang: OutLang, onStream: (s: string, tokens: number) => void): Promise<Section[]> {
   let acc = ''
-  const raw = await generate(engine, prompt(notes.slice(0, engine === 'gemini' ? 20000 : 3000), style, lang), 380, t => { acc += t; onStream(acc) })
+  const raw = await generate(engine, prompt(notes.slice(0, engine === 'gemini' ? 20000 : 3000), style, lang), 380, (t, n) => { acc += t; onStream(acc, n) })
   return parse(raw)
 }
